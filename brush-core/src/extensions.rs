@@ -76,7 +76,8 @@ impl ErrorFormatter for DefaultErrorFormatter {}
 /// Only processes the [`DefaultProcessLauncher`] starts (including for a host's
 /// launcher that hands a request on to it) are native children of the shell.
 /// Those a host's launcher makes itself, with [`ChildProcess::from_future`],
-/// have no process ID, and so take no part in job control:
+/// have no process ID unless it gives them one with
+/// [`ChildProcess::native_child`], and so take no part in job control:
 ///
 /// * `$!` expands to nothing for them, and `jobs -p` has no ID to list.
 /// * `kill` can't signal them, and they can't be stopped (e.g., with Ctrl-Z) or
