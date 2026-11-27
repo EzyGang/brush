@@ -47,9 +47,8 @@ impl ChildProcess {
     ///
     /// * `pid` - The process ID, if known.
     /// * `pgid` - The process group ID, if the process has one.
-    #[allow(dead_code, reason = "unused on platforms that can't start processes")]
     #[must_use]
-    pub(crate) const fn native_child(
+    pub const fn native_child(
         mut self,
         pid: Option<sys::process::ProcessId>,
         pgid: Option<sys::process::ProcessId>,
