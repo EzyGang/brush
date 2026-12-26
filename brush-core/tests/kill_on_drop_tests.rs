@@ -2,7 +2,7 @@
 //! that a child outlives its shell by default, and is reaped when the option is set.
 //!
 //! Note: these tear down the whole runtime, not just the `Shell`. A backgrounded
-//! command runs in a detached `tokio` task owning a *clone* of the shell; the
+//! command runs in a detached task owning a *clone* of the shell; the
 //! shell's job table holds only the task's `TaskHandle`, and dropping that
 //! detaches rather than aborts. Dropping the tasks is what drops the `Child`,
 //! where `kill_on_drop` takes effect.
