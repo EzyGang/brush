@@ -65,9 +65,6 @@ cases:
     expected_stderr: ""
 
   - name: "A large here-string"
-    # TODO(redirection): hangs on macOS and Windows: a here-string's contents are written into a
-    # pipe before anything reads it, and only on Linux is the pipe made big enough to hold them.
-    incompatible_platforms: ["macos", "windows"]
     stdin: |
       pad=
       for ((i = 0; i < 10; i++)); do pad+=0123456789; done
@@ -80,6 +77,42 @@ cases:
     expected_stdout: |
       108889
       1000 999
+    expected_stderr: ""
+
+  - name: "A large here-document in every kind of command"
+    stdin: |
+      big=0123456789abcdef
+      for ((i = 0; i < 13; i++)); do big+=$big; done
+      echo "${#big}"
+      true <<EOF
+      $big
+      EOF
+      echo "unread: $?"
+      { read -r -n 4 start; echo "part: $start"; } <<EOF
+      $big
+      EOF
+      (read -r all; echo "subshell: ${#all}") <<EOF
+      $big
+      EOF
+      for i in 1 2; do
+        mapfile -t lines <<EOF
+      $big
+      $i
+      EOF
+        echo "loop: ${#lines[@]} ${lines[1]}"
+      done
+      while read -r l; do echo "$l"; done <<EOF | { read -r all; echo "pipeline: ${#all}"; }
+      $big
+      EOF
+    expected_exit_code: 0
+    expected_stdout: |
+      131072
+      unread: 0
+      part: 0123
+      subshell: 131072
+      loop: 2 1
+      loop: 2 2
+      pipeline: 131072
     expected_stderr: ""
 
   - name: "Here-document into a function"

@@ -351,3 +351,12 @@ cases:
       fi
 
       $0 $args test.sh 3>output.txt
+
+  - name: "Process substitution: more output than a pipe holds, read by a builtin"
+    stdin: |
+      shopt -u -o posix
+      big=$(printf '%0300000d' 7)
+      read -r line < <(echo "$big")
+      echo "${#line}"
+      { read -r line < <(echo "$big"); echo "background: ${#line}"; } &
+      wait
