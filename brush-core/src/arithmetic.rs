@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use crate::{ExecutionParameters, Shell, env, expansion, extensions, variables};
+use crate::{ExecutionParameters, Shell, env, error, expansion, extensions, variables};
 use brush_parser::ast;
 
 /// Maximum recursion depth for arithmetic variable dereference chains
@@ -96,11 +96,13 @@ pub(crate) async fn expand_and_eval(
     };
     let expanded_self = expansion::basic_expand_word_with_options(shell, params, expr, &options)
         .await
-        .map_err(|_e| EvalError::FailedToExpandExpression(expr.to_owned()))?;
+        .map_err(|err| match err.kind() {
+            error::ErrorKind::RecursionTooDeep(_) => EvalError::RecursionLimitExceeded,
+            _ => EvalError::FailedToExpandExpression(expr.to_owned()),
+        })?;
 
     // Now parse.
-    let expr = brush_parser::arithmetic::parse(&expanded_self)
-        .map_err(|_e| EvalError::ParseError(expanded_self))?;
+    let expr = parse(&expanded_self)?;
 
     // Trace if applicable.
     if trace_if_needed && shell.options().print_commands_and_arguments {
@@ -111,6 +113,13 @@ pub(crate) async fn expand_and_eval(
 
     // Now evaluate.
     expr.eval(shell)
+}
+
+fn parse(expr: &str) -> Result<ast::ArithmeticExpr, EvalError> {
+    brush_parser::arithmetic::parse(expr).map_err(|err| match err {
+        brush_parser::WordParseError::NestedTooDeeply => EvalError::RecursionLimitExceeded,
+        _ => EvalError::ParseError(expr.to_owned()),
+    })
 }
 
 /// Trait implemented by evaluatable arithmetic expressions.
@@ -134,12 +143,29 @@ fn eval_expr_impl(
     shell: &mut Shell<impl extensions::ShellExtensions>,
     depth: u32,
 ) -> Result<i64, EvalError> {
+    if brush_parser::stack::is_low() {
+        return Err(EvalError::RecursionLimitExceeded);
+    }
+
     let value = match expr {
         ast::ArithmeticExpr::Literal(l) => *l,
         ast::ArithmeticExpr::Reference(lvalue) => deref_lvalue(shell, lvalue, depth)?,
         ast::ArithmeticExpr::UnaryOp(op, operand) => apply_unary_op(shell, *op, operand, depth)?,
-        ast::ArithmeticExpr::BinaryOp(op, left, right) => {
-            apply_binary_op(shell, *op, left, right, depth)?
+        ast::ArithmeticExpr::BinaryOp(..) => {
+            // Operators of the same precedence nest to the left, however many there are. So
+            // instead of recursing into left operands, apply the operators to a running value.
+            let mut operations = vec![];
+            let mut first = expr;
+            while let ast::ArithmeticExpr::BinaryOp(op, left, right) = first {
+                operations.push((*op, right));
+                first = left;
+            }
+
+            let mut value = eval_expr_impl(first, shell, depth)?;
+            for (op, right) in operations.into_iter().rev() {
+                value = apply_binary_op(shell, op, value, right, depth)?;
+            }
+            value
         }
         ast::ArithmeticExpr::Conditional(condition, then_expr, else_expr) => {
             let conditional_eval = eval_expr_impl(condition, shell, depth)?;
@@ -159,13 +185,8 @@ fn eval_expr_impl(
             apply_unary_assignment_op(shell, lvalue, *op, depth)?
         }
         ast::ArithmeticExpr::BinaryAssignment(op, lvalue, operand) => {
-            let value = apply_binary_op(
-                shell,
-                *op,
-                &ast::ArithmeticExpr::Reference(lvalue.clone()),
-                operand,
-                depth,
-            )?;
+            let left = deref_lvalue(shell, lvalue, depth)?;
+            let value = apply_binary_op(shell, *op, left, operand, depth)?;
             assign(shell, lvalue, value, depth)?
         }
     };
@@ -214,8 +235,7 @@ fn deref_lvalue(
         }
     };
 
-    let parsed_value = brush_parser::arithmetic::parse(value_str.as_ref())
-        .map_err(|_err| EvalError::ParseError(value_str.to_string()))?;
+    let parsed_value = parse(value_str.as_ref())?;
 
     // Literals don't need depth tracking — they can't cause recursion.
     // Only increment depth when the parsed value requires further evaluation
@@ -251,17 +271,16 @@ fn apply_unary_op(
 fn apply_binary_op(
     shell: &mut Shell<impl extensions::ShellExtensions>,
     op: ast::BinaryOperator,
-    left: &ast::ArithmeticExpr,
+    left: i64,
     right: &ast::ArithmeticExpr,
     depth: u32,
 ) -> Result<i64, EvalError> {
     // First, special-case short-circuiting operators. For those, we need
-    // to ensure we don't eagerly evaluate both operands. After we
-    // get these out of the way, we can easily just evaluate operands
+    // to ensure we don't eagerly evaluate the right operand. After we
+    // get these out of the way, we can easily just evaluate it
     // for the other operators.
     match op {
         ast::BinaryOperator::LogicalAnd => {
-            let left = eval_expr_impl(left, shell, depth)?;
             if left == 0 {
                 return Ok(bool_to_i64(false));
             }
@@ -270,7 +289,6 @@ fn apply_binary_op(
             return Ok(bool_to_i64(right != 0));
         }
         ast::BinaryOperator::LogicalOr => {
-            let left = eval_expr_impl(left, shell, depth)?;
             if left != 0 {
                 return Ok(bool_to_i64(true));
             }
@@ -282,7 +300,6 @@ fn apply_binary_op(
     }
 
     // The remaining operators unconditionally operate both operands.
-    let left = eval_expr_impl(left, shell, depth)?;
     let right = eval_expr_impl(right, shell, depth)?;
 
     #[expect(clippy::cast_possible_truncation)]

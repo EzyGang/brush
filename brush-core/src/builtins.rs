@@ -145,10 +145,11 @@ async fn invoke<SE: extensions::ShellExtensions, B: Builtin<SE>>(
         }
     };
 
-    builtin
-        .execute(context)
-        .await
-        .map_err(|e| error::ErrorKind::BuiltinError(Box::new(e), name).into())
+    builtin.execute(context).await.map_err(|e| {
+        let fatal = e.ends_recursion();
+        let err = error::Error::from(error::ErrorKind::BuiltinError(Box::new(e), name));
+        if fatal { err.into_fatal() } else { err }
+    })
 }
 
 /// Encapsulates a registration for a built-in command.

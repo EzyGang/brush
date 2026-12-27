@@ -401,7 +401,7 @@ cases:
       status: 127
 
   - name: "Self-referencing variable in arithmetic"
-    known_failure_platforms: ["wasi", "windows"] # TODO(arithmetic): the recursion overflows the stack (wasm's, or the main thread's on Windows) before brush's depth limit stops it
+    known_failure_platforms: ["wasi"] # TODO(arithmetic): the recursion overflows the stack before brush's depth limit stops it
     stdin: |
       a=a
       echo "$(( a ))"

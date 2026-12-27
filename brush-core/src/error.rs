@@ -256,9 +256,13 @@ pub enum ErrorKind {
     #[error("interrupted")]
     Interrupted,
 
-    /// Maximum function call depth was exceeded.
-    #[error("maximum function call depth exceeded")]
-    MaxFunctionCallDepthExceeded,
+    /// The given function was called at the given depth, the maximum one.
+    #[error("{0}: maximum function nesting level exceeded ({1})")]
+    MaxFunctionCallDepthExceeded(String, usize),
+
+    /// The shell stopped recursing, in the given function if any, before the stack overflowed.
+    #[error("{}recursion too deep", .0.as_ref().map(|name| std::format!("{name}: ")).unwrap_or_default())]
+    RecursionTooDeep(Option<String>),
 
     /// System time error.
     #[error("system time error: {0}")]
@@ -341,11 +345,26 @@ pub trait BuiltinError: std::error::Error + ConvertibleToExitCode + Send + Sync 
     fn as_io_error(&self) -> Option<&std::io::Error> {
         None
     }
+
+    /// Returns whether the error ended a recursion that the built-in command was part of, and so
+    /// must end every command of that recursion too. Not every fatal error does: `command` keeps
+    /// the ones of a special builtin from being fatal.
+    fn ends_recursion(&self) -> bool {
+        false
+    }
 }
 
 impl BuiltinError for Error {
     fn as_io_error(&self) -> Option<&std::io::Error> {
         self.as_io_error()
+    }
+
+    fn ends_recursion(&self) -> bool {
+        match self.kind() {
+            ErrorKind::RecursionTooDeep(_) | ErrorKind::MaxFunctionCallDepthExceeded(..) => true,
+            ErrorKind::BuiltinError(inner, _) => inner.ends_recursion(),
+            _ => false,
+        }
     }
 }
 

@@ -16,6 +16,7 @@ use crate::ParserOptions;
 use crate::SourceSpan;
 use crate::ast;
 use crate::error;
+use crate::stack;
 
 /// Encapsulates a `WordPiece` together with its position in the string it came from.
 #[derive(Clone, Debug)]
@@ -545,7 +546,8 @@ fn cacheable_parse(
 ) -> Result<Vec<WordPieceWithSource>, error::WordParseError> {
     tracing::debug!(target: "expansion", "Parsing word '{}'", word);
 
-    let pieces = expansion_parser::unexpanded_word(word, options)
+    let pieces = stack::within_limits(|| expansion_parser::unexpanded_word(word, options))
+        .ok_or(error::WordParseError::NestedTooDeeply)?
         .map_err(|err| error::WordParseError::Word(word.to_owned(), err.into()))?;
 
     tracing::debug!(target: "expansion", "Parsed word '{}' => {{{:?}}}", word, pieces);
@@ -658,7 +660,10 @@ pub fn parse_double_quoted_text(
     kind: DoubleQuotedTextKind,
     options: &ParserOptions,
 ) -> Result<Vec<WordPieceWithSource>, error::WordParseError> {
-    expansion_parser::unexpanded_double_quoted_text(text, options, &kind.rules())
+    let rules = kind.rules();
+    let parse = || expansion_parser::unexpanded_double_quoted_text(text, options, &rules);
+    stack::within_limits(parse)
+        .ok_or(error::WordParseError::NestedTooDeeply)?
         .map_err(|err| error::WordParseError::Word(text.to_owned(), err.into()))
 }
 
@@ -693,7 +698,8 @@ pub fn parse_parameter(
     word: &str,
     options: &ParserOptions,
 ) -> Result<Parameter, error::WordParseError> {
-    expansion_parser::parameter(word, options)
+    stack::within_limits(|| expansion_parser::parameter(word, options))
+        .ok_or(error::WordParseError::NestedTooDeeply)?
         .map_err(|err| error::WordParseError::Parameter(word.to_owned(), err.into()))
 }
 
@@ -707,7 +713,8 @@ pub fn parse_brace_expansions(
     word: &str,
     options: &ParserOptions,
 ) -> Result<Option<Vec<BraceExpressionOrText>>, error::WordParseError> {
-    expansion_parser::brace_expansions(word, options)
+    stack::within_limits(|| expansion_parser::brace_expansions(word, options))
+        .ok_or(error::WordParseError::NestedTooDeeply)?
         .map_err(|err| error::WordParseError::BraceExpansion(word.to_owned(), err.into()))
 }
 
@@ -723,7 +730,8 @@ pub fn parse_scalar_assignment(
     word: &str,
     options: &ParserOptions,
 ) -> Result<ast::Assignment, error::WordParseError> {
-    expansion_parser::name_equals_scalar_value(word, options)
+    stack::within_limits(|| expansion_parser::name_equals_scalar_value(word, options))
+        .ok_or(error::WordParseError::NestedTooDeeply)?
         .map_err(|err| error::WordParseError::Word(word.to_owned(), err.into()))
 }
 
@@ -884,7 +892,10 @@ peg::parser! {
         // would otherwise take time exponential in its length.
         #[cache]
         pub(crate) rule brace_expr() -> BraceExpression =
-            "{" inner:brace_expr_inner() "}" { inner }
+            "{" #{|_, position| stack::enter(position)} inner:(e:brace_expr_inner() "}" { e })? {?
+                stack::leave();
+                inner.ok_or("brace expression")
+            }
 
         // Parses the text inside a complete brace expression; basically the complete brace
         // expression without the opening and closing brace characters.
@@ -986,7 +997,7 @@ peg::parser! {
 
         // This rule matches an arithmetic word followed by a right parenthesis. It must consume the right parenthesis.
         rule arithmetic_word_plus_right_paren() =
-            arithmetic_word(<[')']>) ")"
+            #{|_, position| stack::check(position)} arithmetic_word(<[')']>) ")"
 
         rule word_piece_with_source<T>(stop_condition: rule<T>) -> WordPieceWithSource =
             start_index:position!() piece:word_piece(<stop_condition()>) end_index:position!() {
@@ -1447,7 +1458,7 @@ peg::parser! {
             name:assigned_scalar_name() "[" ai:array_index() "]" { (name, ai) }
 
         rule array_index() -> &'input str =
-            $(arithmetic_word(<"]">))
+            #{|_, position| stack::check(position)} index:$(arithmetic_word(<"]">)) { index }
 
         rule assigned_scalar_name() -> &'input str =
             $(alpha_or_underscore() non_first_variable_char()*)

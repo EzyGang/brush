@@ -1,6 +1,6 @@
 //! Parser for shell test commands.
 
-use crate::{ast, error};
+use crate::{ast, error, stack};
 
 /// Parses a test command expression.
 ///
@@ -8,8 +8,9 @@ use crate::{ast, error};
 ///
 /// * `input` - The test command expression to parse, in string form.
 pub fn parse<S: AsRef<str>>(input: &[S]) -> Result<ast::TestExpr, error::TestCommandParseError> {
-    let expr =
-        test_command::full_expression(&input.iter().map(AsRef::as_ref).collect::<Vec<&str>>())?;
+    let input = input.iter().map(AsRef::as_ref).collect::<Vec<&str>>();
+    let expr = stack::within_limits(|| test_command::full_expression(&input))
+        .ok_or(error::TestCommandParseError::NestedTooDeeply)??;
 
     Ok(expr)
 }
@@ -41,15 +42,18 @@ peg::parser! {
         rule four_arg_expr() -> ast::TestExpr =
             ["!"] e:three_arg_expr() { ast::TestExpr::Not(Box::from(e)) }
 
+        // Checks the stack before an operand that the grammar recurses into.
+        rule operand() = #{|_, position| stack::check(position)}
+
         rule expression() -> ast::TestExpr = precedence! {
             // `-a` binds tighter than `-o`.
             left:(@) ["-o"] right:@ { ast::TestExpr::Or(Box::from(left), Box::from(right)) }
             --
             left:(@) ["-a"] right:@ { ast::TestExpr::And(Box::from(left), Box::from(right)) }
             --
-            ["("] e:expression() [")"] { ast::TestExpr::Parenthesized(Box::from(e)) }
+            ["("] operand() e:expression() [")"] { ast::TestExpr::Parenthesized(Box::from(e)) }
             --
-            ["!"] e:@ { ast::TestExpr::Not(Box::from(e)) }
+            ["!"] operand() e:@ { ast::TestExpr::Not(Box::from(e)) }
             --
             [left] op:binary_op() [right] { ast::TestExpr::BinaryTest(op, left.to_owned(), right.to_owned()) }
             --

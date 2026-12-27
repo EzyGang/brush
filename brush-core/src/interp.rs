@@ -669,6 +669,9 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
         mut pipeline_context: PipelineExecutionContext<'_, SE>,
         mut params: ExecutionParameters,
     ) -> Result<ExecutionSpawnResult, error::Error> {
+        // Whatever runs a command, however indirectly, does it here.
+        pipeline_context.shell.check_stack()?;
+
         if pipeline_context.shell.options().do_not_execute_commands {
             return Ok(ExecutionSpawnResult::Completed(ExecutionResult::success()));
         }
@@ -726,6 +729,9 @@ impl Execute for ast::CompoundCommand {
                 // Clone off a new subshell, and run the body of the subshell there.
                 // TODO(source-info): Do we need to reset the line number?
                 let mut subshell = shell.clone();
+
+                // Recursion through subshells may never wait for anything, so let the task yield.
+                tokio::task::coop::consume_budget().await;
 
                 // Handle errors within the subshell context to prevent fatal errors
                 // from propagating to the parent shell.

@@ -115,6 +115,9 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         params: &ExecutionParameters,
         call_type: callstack::ScriptCallType,
     ) -> Result<ExecutionResult, error::Error> {
+        // The parser checks the stack too, but would report that the script's syntax is too deep.
+        self.check_stack()?;
+
         let path = path.as_ref();
         tracing::debug!("sourcing: {}", path.display());
 
@@ -194,6 +197,9 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         source_info: &crate::SourceInfo,
         params: &ExecutionParameters,
     ) -> Result<ExecutionResult, error::Error> {
+        // As for a script file, so that the parser doesn't blame the syntax.
+        self.check_stack()?;
+
         let parse_result = self.parse_string(command);
         self.run_parsed_result(parse_result, source_info, params)
             .await
