@@ -805,6 +805,9 @@ pub(crate) async fn invoke_shell_function(
 
     let positional_args = args.iter().map(|a| a.to_string());
 
+    // Recursion may never wait for anything, so let the task yield here.
+    tokio::task::coop::consume_budget().await;
+
     // Enter the function; it's left however its body ends, even if it's cancelled.
     let mut shell =
         context

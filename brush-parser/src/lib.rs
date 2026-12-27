@@ -15,6 +15,7 @@ pub mod docs {
 pub mod pattern;
 pub mod prompt;
 pub mod readline_binding;
+pub mod stack;
 pub mod test_command;
 pub mod word;
 

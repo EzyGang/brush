@@ -966,10 +966,15 @@ async fn call_completion_function(
 
     tracing::debug!(target: trace_categories::COMPLETION, "[completion function '{function_name}' returned: {invoke_result:?}]");
 
-    let result = invoke_result.unwrap_or_else(|e| {
-        tracing::warn!(target: trace_categories::COMPLETION, "error while running completion function '{function_name}': {e}");
-        1 // Report back a non-zero exit code.
-    });
+    let result = match invoke_result {
+        Ok(result) => result,
+        // Only a warning would tell of this, and only in a log.
+        Err(e) if matches!(e.kind(), error::ErrorKind::RecursionTooDeep(_)) => return Err(e),
+        Err(e) => {
+            tracing::warn!(target: trace_categories::COMPLETION, "error while running completion function '{function_name}': {e}");
+            1 // Report back a non-zero exit code.
+        }
+    };
 
     // Like bash, take `COMPREPLY` out of the shell even if it's discarded below.
     let reply = shell.env_mut().unset("COMPREPLY")?;

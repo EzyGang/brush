@@ -3,7 +3,7 @@
 use crate::SourceSpan;
 use crate::ast::{self, SeparatorOperator, SourceLocation, maybe_location};
 use crate::tokenizer::Token;
-use crate::word;
+use crate::{stack, word};
 
 use super::{ParserOptions, Tokens};
 
@@ -86,6 +86,12 @@ peg::parser! {
 
         // N.B. We needed to move the function definition branch up to avoid conflicts with array assignment syntax.
         rule command() -> ast::Command =
+            #{|_, position| stack::enter(position)} c:unlimited_command()? {?
+                stack::leave();
+                c.ok_or("command")
+            }
+
+        rule unlimited_command() -> ast::Command =
             f:function_definition() { ast::Command::Function(f) } /
             c:simple_command() { ast::Command::Simple(c) } /
             c:compound_command() r:redirect_list()? { ast::Command::Compound(c, r) } /
@@ -131,12 +137,15 @@ peg::parser! {
 
         rule arithmetic_expression_piece() =
             // Allow a parenthesized expression (with matching opening and closing parens).
-            specific_operator("(") (!specific_operator(")") arithmetic_expression_piece())* specific_operator(")") {} /
+            specific_operator("(") operand() (!specific_operator(")") arithmetic_expression_piece())* specific_operator(")") {} /
             // Otherwise consume any token that's neither the normal end of the entire arithmetic expression, nor an
             // unexpected mismatched closing parenthesis. In the latter case, it may be that this really was never an
             // arithmetic expression in the first place and we need to backtrack and instead try parsing as a subshell
             // command instead.
             !arithmetic_end() !specific_operator(")") [_] {}
+
+        // Checks the stack before something that the grammar recurses into.
+        rule operand() = #{|_, position| stack::check(position)}
 
         // The tokenizer reads `;;` as a single operator, so in the header of an arithmetic for
         // loop, an expression must also stop in front of `;;`.
@@ -214,12 +223,17 @@ peg::parser! {
             body:brace_group() { ast::DoGroupCommand { list: body.list, loc: body.loc } }
 
         rule extended_test_command() -> ast::ExtendedTestExprCommand =
-            s:specific_word("[[") linebreak() expr:extended_test_expression() e:specific_word("]]") {
+            s:specific_word("[[") linebreak() expr:extended_test_expression() e:specific_word("]]") {?
+                if !expr.nests_within(stack::MAX_NESTING) {
+                    stack::exceed_limit();
+                    return Err("extended test command");
+                }
+
                 let start = s.location();
                 let end = e.location();
                 let loc = SourceSpan::within(start, end);
 
-                ast::ExtendedTestExprCommand { expr, loc }
+                Ok(ast::ExtendedTestExprCommand { expr, loc })
             }
 
         // N.B. The placement of linebreak() here matches bash's handling of newlines
@@ -232,9 +246,9 @@ peg::parser! {
             --
             left:(@) specific_operator("&&") linebreak() right:@ { ast::ExtendedTestExpr::And(Box::from(left), Box::from(right)) }
             --
-            specific_word("!") linebreak() e:@ { ast::ExtendedTestExpr::Not(Box::from(e)) }
+            specific_word("!") operand() linebreak() e:@ { ast::ExtendedTestExpr::Not(Box::from(e)) }
             --
-            specific_operator("(") linebreak() e:extended_test_expression() specific_operator(")") linebreak() { ast::ExtendedTestExpr::Parenthesized(Box::from(e)) }
+            specific_operator("(") operand() linebreak() e:extended_test_expression() specific_operator(")") linebreak() { ast::ExtendedTestExpr::Parenthesized(Box::from(e)) }
             --
             !extended_unary_predicate() e:extended_test_binary_predicate() linebreak() { e }
             --
@@ -315,7 +329,7 @@ peg::parser! {
         rule regex_word_piece() =
             word() {} /
             specific_operator("|") {} /
-            specific_operator("(") parenthesized_regex_word()* specific_operator(")") {}
+            specific_operator("(") operand() parenthesized_regex_word()* specific_operator(")") {}
 
         rule parenthesized_regex_word() =
             regex_word_piece() /

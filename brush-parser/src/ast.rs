@@ -360,7 +360,7 @@ impl Display for Pipeline {
 }
 
 /// Represents a shell command.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[cfg_attr(
     any(test, feature = "serde"),
@@ -393,9 +393,23 @@ impl SourceLocation for Command {
     }
 }
 
+/// Every way for a command to hold others leads back to a command, so here is where to make room for
+/// cloning or displaying them.
+impl Clone for Command {
+    fn clone(&self) -> Self {
+        crate::stack::with_room(|| match self {
+            Self::Simple(command) => Self::Simple(command.clone()),
+            Self::Compound(command, redirects) => {
+                Self::Compound(command.clone(), redirects.clone())
+            }
+            Self::Function(definition) => Self::Function(definition.clone()),
+        })
+    }
+}
+
 impl Display for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
+        crate::stack::with_room(|| match self {
             Self::Simple(simple_command) => write!(f, "{simple_command}"),
             Self::Compound(compound_command, redirect_list) => {
                 write!(f, "{compound_command}")?;
@@ -405,7 +419,7 @@ impl Display for Command {
                 Ok(())
             }
             Self::Function(function_definition) => write!(f, "{function_definition}"),
-        }
+        })
     }
 }
 
@@ -1714,6 +1728,22 @@ impl Display for IoHereDocument {
     }
 }
 
+/// An expression with operands of its own type.
+trait Nested: Sized {
+    /// Replaces the operands with ones that have none, moving the originals to `pending`.
+    fn take_nested(&mut self, pending: &mut Vec<Self>);
+}
+
+/// Drops the operands of an expression, and theirs, one after another. Dropping them recursively
+/// takes stack for each operator, and an expression can have any number of those.
+fn drop_nested(expr: &mut impl Nested) {
+    let mut pending = vec![];
+    expr.take_nested(&mut pending);
+    while let Some(mut nested) = pending.pop() {
+        nested.take_nested(&mut pending);
+    }
+}
+
 /// A (non-extended) test expression.
 #[derive(Clone, Debug)]
 #[cfg_attr(
@@ -1745,6 +1775,28 @@ impl SourceLocation for TestExpr {
     fn location(&self) -> Option<SourceSpan> {
         // TODO(source-location): complete
         None
+    }
+}
+
+impl Nested for TestExpr {
+    fn take_nested(&mut self, pending: &mut Vec<Self>) {
+        let mut take = |nested: &mut Box<Self>| {
+            pending.push(std::mem::replace(nested, Self::False));
+        };
+        match self {
+            Self::And(left, right) | Self::Or(left, right) => {
+                take(left);
+                take(right);
+            }
+            Self::Not(inner) | Self::Parenthesized(inner) => take(inner),
+            Self::False | Self::Literal(_) | Self::UnaryTest(..) | Self::BinaryTest(..) => (),
+        }
+    }
+}
+
+impl Drop for TestExpr {
+    fn drop(&mut self) {
+        drop_nested(self);
     }
 }
 
@@ -1783,6 +1835,50 @@ pub enum ExtendedTestExpr {
     UnaryTest(UnaryPredicate, Word),
     /// A binary test operation.
     BinaryTest(BinaryPredicate, Word, Word),
+}
+
+impl ExtendedTestExpr {
+    /// Returns whether no expression is nested deeper than `limit` in this one. It doesn't recurse,
+    /// so the expression can be of any depth.
+    pub(crate) fn nests_within(&self, limit: u32) -> bool {
+        let mut pending = vec![(self, 0)];
+        while let Some((expr, depth)) = pending.pop() {
+            if depth > limit {
+                return false;
+            }
+            match expr {
+                Self::And(left, right) | Self::Or(left, right) => {
+                    pending.extend([(&**left, depth + 1), (&**right, depth + 1)]);
+                }
+                Self::Not(inner) | Self::Parenthesized(inner) => pending.push((inner, depth + 1)),
+                Self::UnaryTest(..) | Self::BinaryTest(..) => (),
+            }
+        }
+        true
+    }
+}
+
+impl Nested for ExtendedTestExpr {
+    fn take_nested(&mut self, pending: &mut Vec<Self>) {
+        let mut take = |nested: &mut Box<Self>| {
+            let leaf = Self::UnaryTest(UnaryPredicate::StringHasNonZeroLength, Word::new(""));
+            pending.push(std::mem::replace(nested, leaf));
+        };
+        match self {
+            Self::And(left, right) | Self::Or(left, right) => {
+                take(left);
+                take(right);
+            }
+            Self::Not(inner) | Self::Parenthesized(inner) => take(inner),
+            Self::UnaryTest(..) | Self::BinaryTest(..) => (),
+        }
+    }
+}
+
+impl Drop for ExtendedTestExpr {
+    fn drop(&mut self) {
+        drop_nested(self);
+    }
 }
 
 impl Display for ExtendedTestExpr {
@@ -2180,18 +2276,71 @@ impl<'a> arbitrary::Arbitrary<'a> for ArithmeticExpr {
     }
 }
 
+impl Nested for ArithmeticExpr {
+    fn take_nested(&mut self, pending: &mut Vec<Self>) {
+        let mut take = |nested: &mut Box<Self>| {
+            pending.push(std::mem::replace(nested, Self::Literal(0)));
+        };
+        match self {
+            Self::Literal(_)
+            | Self::Reference(ArithmeticTarget::Variable(_))
+            | Self::UnaryAssignment(_, ArithmeticTarget::Variable(_)) => (),
+            Self::Reference(ArithmeticTarget::ArrayElement(_, nested))
+            | Self::UnaryAssignment(_, ArithmeticTarget::ArrayElement(_, nested))
+            | Self::UnaryOp(_, nested)
+            | Self::Assignment(ArithmeticTarget::Variable(_), nested)
+            | Self::BinaryAssignment(_, ArithmeticTarget::Variable(_), nested) => take(nested),
+            Self::BinaryOp(_, left, right)
+            | Self::Assignment(ArithmeticTarget::ArrayElement(_, left), right)
+            | Self::BinaryAssignment(_, ArithmeticTarget::ArrayElement(_, left), right) => {
+                take(left);
+                take(right);
+            }
+            Self::Conditional(condition, if_branch, else_branch) => {
+                take(condition);
+                take(if_branch);
+                take(else_branch);
+            }
+        }
+    }
+}
+
+impl Drop for ArithmeticExpr {
+    fn drop(&mut self) {
+        drop_nested(self);
+    }
+}
+
 impl Display for ArithmeticExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Only tracing displays an expression, and it can't report an error.
+        if crate::stack::is_low() {
+            return f.write_str("...");
+        }
+
         match self {
             Self::Literal(literal) => write!(f, "{literal}"),
             Self::Reference(target) => write!(f, "{target}"),
             Self::UnaryOp(op, operand) => write!(f, "{op}{operand}"),
-            Self::BinaryOp(op, left, right) => {
-                if matches!(op, BinaryOperator::Comma) {
-                    write!(f, "{left}{op} {right}")
-                } else {
-                    write!(f, "{left} {op} {right}")
+            Self::BinaryOp(..) => {
+                // Operators of the same precedence nest to the left, however many there are.
+                let mut operations = vec![];
+                let mut first = self;
+                while let Self::BinaryOp(op, left, right) = first {
+                    operations.push((op, right));
+                    first = left;
                 }
+
+                write!(f, "{first}")?;
+                for (op, right) in operations.into_iter().rev() {
+                    let space = if matches!(op, BinaryOperator::Comma) {
+                        ""
+                    } else {
+                        " "
+                    };
+                    write!(f, "{space}{op} {right}")?;
+                }
+                Ok(())
             }
             Self::Conditional(condition, if_branch, else_branch) => {
                 write!(f, "{condition} ? {if_branch} : {else_branch}")

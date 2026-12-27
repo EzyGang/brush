@@ -669,6 +669,9 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
         mut pipeline_context: PipelineExecutionContext<'_, SE>,
         mut params: ExecutionParameters,
     ) -> Result<ExecutionSpawnResult, error::Error> {
+        // Whatever runs a command, however indirectly, does it here.
+        pipeline_context.shell.check_stack()?;
+
         if pipeline_context.shell.options().do_not_execute_commands {
             return Ok(ExecutionSpawnResult::Completed(ExecutionResult::success()));
         }
@@ -726,6 +729,9 @@ impl Execute for ast::CompoundCommand {
                 // Clone off a new subshell, and run the body of the subshell there.
                 // TODO(source-info): Do we need to reset the line number?
                 let mut subshell = shell.clone();
+
+                // Recursion through subshells may never wait for anything, so let the task yield.
+                tokio::task::coop::consume_budget().await;
 
                 // Handle errors within the subshell context to prevent fatal errors
                 // from propagating to the parent shell.
@@ -897,6 +903,9 @@ impl Execute for ast::ForClauseCommand {
             if is_break || result.is_continue() {
                 break;
             }
+
+            // A body of builtins may never wait for anything, so let the task yield here.
+            tokio::task::coop::consume_budget().await;
         }
 
         shell.set_last_exit_status(result.exit_code.into());
@@ -1075,6 +1084,9 @@ impl Execute for (WhileOrUntil, &ast::WhileOrUntilClauseCommand) {
             if is_break || result.is_continue() {
                 break;
             }
+
+            // A body of builtins may never wait for anything, so let the task yield here.
+            tokio::task::coop::consume_budget().await;
         }
 
         shell.set_last_exit_status(result.exit_code.into());
@@ -1138,6 +1150,9 @@ impl Execute for ast::ArithmeticForClauseCommand {
             if let Some(updater) = &self.updater {
                 updater.eval(shell, params, true).await?;
             }
+
+            // A body of builtins may never wait for anything, so let the task yield here.
+            tokio::task::coop::consume_budget().await;
         }
 
         shell.set_last_exit_status(result.exit_code.into());
@@ -1960,7 +1975,7 @@ pub(crate) async fn setup_redirect(
                 io_here.doc.flatten()
             };
 
-            let f = setup_open_file_with_contents(io_here_doc.as_str())?;
+            let f = sys::pipes::open_with_contents(io_here_doc.as_bytes())?;
 
             params.open_files.set_fd(fd_num, f);
         }
@@ -1972,7 +1987,7 @@ pub(crate) async fn setup_redirect(
             let mut expanded_word = expansion::basic_expand_word(shell, params, word).await?;
             expanded_word.push('\n');
 
-            let f = setup_open_file_with_contents(expanded_word.as_str())?;
+            let f = sys::pipes::open_with_contents(expanded_word.as_bytes())?;
 
             params.open_files.set_fd(fd_num, f);
         }
@@ -2084,27 +2099,6 @@ fn setup_process_substitution(
     }
 
     Ok((candidate_fd_num, target_file))
-}
-
-fn setup_open_file_with_contents(contents: &str) -> Result<OpenFile, error::Error> {
-    let (reader, mut writer) = sys::pipes::pipe()?;
-
-    let bytes = contents.as_bytes();
-
-    // ast-grep-ignore: platform-cfg-outside-sys
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        use std::os::fd::AsFd as _;
-
-        let len = i32::try_from(bytes.len())
-            .map_err(|_err| error::Error::from(error::ErrorKind::TooMuchData))?;
-        nix::fcntl::fcntl(reader.as_fd(), nix::fcntl::FcntlArg::F_SETPIPE_SZ(len))?;
-    }
-
-    writer.write_all(bytes)?;
-    drop(writer);
-
-    Ok(reader.into())
 }
 
 // Sizes depend on the platform's types, so they're only checked where they were measured.

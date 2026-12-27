@@ -979,7 +979,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
     async fn expand_word(&mut self, word: &str) -> Result<Expansion, error::Error> {
         let context = self.top_level_context();
 
-        let Some(brace_words) = self.brace_expand_if_needed(word) else {
+        let Some(brace_words) = self.brace_expand_if_needed(word)? else {
             return self.basic_expand(word, context).await;
         };
 
@@ -1118,23 +1118,24 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
 
     /// Performs brace expansion on the word, yielding the resulting words, or `None` if
     /// the word contains no brace expression.
-    fn brace_expand_if_needed(&self, word: &str) -> Option<Vec<String>> {
+    fn brace_expand_if_needed(&self, word: &str) -> Result<Option<Vec<String>>, error::Error> {
         // We perform a non-authoritative check to see if the string *may* contain braces
         // to expand. There may be false positives, but must be no false negatives.
         if !self.kind.brace_expands()
             || !self.shell.options().perform_brace_expansion
             || !may_contain_braces_to_expand(word)
         {
-            return None;
+            return Ok(None);
         }
 
         let brace_expansion_pieces =
             match brush_parser::word::parse_brace_expansions(word, &self.parser_options) {
                 Ok(Some(pieces)) => pieces,
-                Ok(None) => return None,
+                Ok(None) => return Ok(None),
+                Err(err @ brush_parser::WordParseError::NestedTooDeeply) => return Err(err.into()),
                 Err(err) => {
                     tracing::error!("failed to parse for brace expansion: {err:?}");
-                    return None;
+                    return Ok(None);
                 }
             };
 
@@ -1147,7 +1148,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
             .filter(|s| !s.is_empty())
             .collect();
 
-        Some(words)
+        Ok(Some(words))
     }
 
     /// Apply tilde-expansion, parameter expansion, command substitution, and arithmetic expansion;
@@ -1221,6 +1222,8 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
         word_piece: brush_parser::word::WordPiece,
         context: WordContext,
     ) -> Result<Expansion, error::Error> {
+        self.shell.check_stack()?;
+
         let expansion: Expansion = match word_piece {
             brush_parser::word::WordPiece::Text(s) => {
                 Expansion::from(ExpansionPiece::UnquotedLiteral(s))
@@ -2634,7 +2637,7 @@ mod tests {
         let params = shell.default_exec_params();
         let expander = WordExpander::new(&mut shell, &params, WordKind::Command);
 
-        let expand = |w| expander.brace_expand_if_needed(w);
+        let expand = |w| expander.brace_expand_if_needed(w).unwrap();
         assert_eq!(expand("abc"), None);
         assert_eq!(expand("a{,b}d"), Some(vec!["ad".into(), "abd".into()]));
         assert_eq!(expand("a{b,c}d"), Some(vec!["abd".into(), "acd".into()]));

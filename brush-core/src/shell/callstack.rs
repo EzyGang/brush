@@ -58,6 +58,23 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         Ok(())
     }
 
+    /// Fails if too little of the stack is left to run another command. As in bash when a function
+    /// nests too deeply, that aborts all the commands being run, not just the innermost one.
+    pub(crate) fn check_stack(&self) -> Result<(), error::Error> {
+        if !brush_parser::stack::is_low() {
+            return Ok(());
+        }
+
+        let function = self
+            .call_stack
+            .iter()
+            .find_map(|frame| match &frame.frame_type {
+                callstack::FrameType::Function(call) => Some(call.function_name.clone()),
+                _ => None,
+            });
+        Err(error::Error::from(error::ErrorKind::RecursionTooDeep(function)).into_fatal())
+    }
+
     /// Enters a trap handler for `signal` on the shell, until the returned guard is dropped.
     /// Leaving it restores `$?`, so the handler doesn't change the status that triggered it.
     pub(crate) fn enter_trap_handler(
@@ -103,10 +120,18 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         function: &functions::Registration,
         args: impl IntoIterator<Item = String>,
     ) -> Result<ShellGuard<'_, SE>, error::Error> {
-        if let Some(max_call_depth) = self.options.max_function_call_depth
-            && self.call_stack.function_call_depth() >= max_call_depth
+        let funcnest = self
+            .env_str("FUNCNEST")
+            .and_then(|value| value.parse().ok());
+        let limits = [
+            self.options.max_function_call_depth,
+            funcnest.filter(|&n| n > 0),
+        ];
+        if let Some(limit) = limits.into_iter().flatten().min()
+            && self.call_stack.function_call_depth() >= limit
         {
-            return Err(error::ErrorKind::MaxFunctionCallDepthExceeded.into());
+            let kind = error::ErrorKind::MaxFunctionCallDepthExceeded(name.to_owned(), limit);
+            return Err(error::Error::from(kind).into_fatal());
         }
 
         if tracing::enabled!(target: trace_categories::FUNCTIONS, tracing::Level::DEBUG) {

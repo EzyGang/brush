@@ -18,6 +18,8 @@ pub(crate) async fn eval_extended_test_expr(
     shell: &mut Shell<impl extensions::ShellExtensions>,
     params: &ExecutionParameters,
 ) -> Result<bool, error::Error> {
+    shell.check_stack()?;
+
     match expr {
         ast::ExtendedTestExpr::UnaryTest(op, operand) => {
             apply_unary_predicate(op, operand, shell, params).await

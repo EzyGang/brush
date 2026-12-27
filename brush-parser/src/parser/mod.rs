@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use bon::bon;
 
 use crate::ast;
+use crate::stack;
 use crate::tokenizer::{Token, TokenEndReason, Tokenizer, TokenizerOptions, Tokens};
 
 pub mod peg;
@@ -181,8 +182,11 @@ impl<R: std::io::BufRead> Parser<R> {
         &mut self,
     ) -> Result<ast::FunctionBody, crate::error::ParseError> {
         let tokens = self.tokenize()?;
-        let parse_result =
-            peg::token_parser::function_parens_and_body(&Tokens { tokens: &tokens }, &self.options);
+        let input = Tokens { tokens: &tokens };
+        let parse_result = stack::within_limits(|| {
+            peg::token_parser::function_parens_and_body(&input, &self.options)
+        })
+        .ok_or(crate::error::ParseError::NestedTooDeeply)?;
         parse_result_to_error(parse_result, &tokens)
     }
 
@@ -231,7 +235,9 @@ pub fn parse_tokens(
     tokens: &[Token],
     options: &ParserOptions,
 ) -> Result<ast::Program, crate::error::ParseError> {
-    let parse_result = peg::token_parser::program(&Tokens { tokens }, options);
+    let parse = || peg::token_parser::program(&Tokens { tokens }, options);
+    let parse_result =
+        stack::within_limits(parse).ok_or(crate::error::ParseError::NestedTooDeeply)?;
     parse_result_to_error(parse_result, tokens)
 }
 
@@ -249,7 +255,8 @@ pub(crate) fn parse_compound_assignment_value(
     let mut parser = Parser::new(input.as_bytes(), options);
     let tokens = parser.tokenize().ok()?;
     let tokens = Tokens { tokens: &tokens };
-    let elements = peg::token_parser::compound_assignment_value(&tokens, options).ok()?;
+    let parse = || peg::token_parser::compound_assignment_value(&tokens, options);
+    let elements = stack::within_limits(parse)?.ok()?;
     Some(elements.into_iter().cloned().collect())
 }
 

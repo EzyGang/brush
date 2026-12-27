@@ -2,6 +2,7 @@
 
 use crate::ast;
 use crate::error;
+use crate::stack;
 
 /// Parses a shell arithmetic expression.
 ///
@@ -9,13 +10,22 @@ use crate::error;
 ///
 /// * `input` - The arithmetic expression to parse, in string form.
 pub fn parse(input: &str) -> Result<ast::ArithmeticExpr, error::WordParseError> {
+    // The cache clones an expression, which takes stack for every operator in it.
+    if input.len() > stack::MAX_NESTING as usize {
+        return uncached_parse(input);
+    }
     cacheable_parse(input)
 }
 
 #[cached::macros::cached(max_size = 64, key = "String", convert = r#"{ input.to_owned() }"#)]
 fn cacheable_parse(input: &str) -> Result<ast::ArithmeticExpr, error::WordParseError> {
+    uncached_parse(input)
+}
+
+fn uncached_parse(input: &str) -> Result<ast::ArithmeticExpr, error::WordParseError> {
     tracing::debug!(target: "arithmetic", "parsing arithmetic expression: '{input}'");
-    arithmetic::full_expression(input)
+    stack::within_limits(|| arithmetic::full_expression(input))
+        .ok_or(error::WordParseError::NestedTooDeeply)?
         .map_err(|e| error::WordParseError::ArithmeticExpression(e.into()))
 }
 
@@ -27,7 +37,13 @@ peg::parser! {
             _ ![_] { ast::ArithmeticExpr::Literal(0) } /
             _ e:expression() _ { e }
 
-        pub(crate) rule expression() -> ast::ArithmeticExpr = precedence!{
+        // Checks the stack before an operand that the grammar recurses into.
+        rule operand() = #{|_, position| stack::check(position)}
+
+        pub(crate) rule expression() -> ast::ArithmeticExpr =
+            operand() e:comma_expression() { e }
+
+        rule comma_expression() -> ast::ArithmeticExpr = precedence!{
             x:(@) _ "," _ y:@ { ast::ArithmeticExpr::BinaryOp(ast::BinaryOperator::Comma, Box::new(x), Box::new(y)) }
             --
             x:assignment() { x }
@@ -37,7 +53,7 @@ peg::parser! {
         // or array element can be assigned to, so something like `-x = 1` or `(x) = 1` is
         // an error instead of an assignment nested inside a unary or binary operator.
         rule assignment() -> ast::ArithmeticExpr =
-            x:lvalue() _ op:assignment_operator() _ y:assignment() {
+            operand() &assignment_start() x:lvalue() _ op:assignment_operator() _ y:assignment() {
                 match op {
                     Some(op) => ast::ArithmeticExpr::BinaryAssignment(op, x, Box::new(y)),
                     None => ast::ArithmeticExpr::Assignment(x, Box::new(y)),
@@ -59,7 +75,7 @@ peg::parser! {
             "=" !"=" { None }
 
         rule conditional() -> ast::ArithmeticExpr = precedence!{
-            x:@ _ "?" _ y:expression() _ ":" _ z:(@) { ast::ArithmeticExpr::Conditional(Box::new(x), Box::new(y), Box::new(z)) }
+            x:@ _ "?" _ y:expression() _ ":" operand() _ z:(@) { ast::ArithmeticExpr::Conditional(Box::new(x), Box::new(y), Box::new(z)) }
             --
             x:(@) _ "||" _ y:@ { ast::ArithmeticExpr::BinaryOp(ast::BinaryOperator::LogicalOr, Box::new(x), Box::new(y)) }
             --
@@ -89,25 +105,41 @@ peg::parser! {
             x:(@) _ "%" _ y:@ { ast::ArithmeticExpr::BinaryOp(ast::BinaryOperator::Modulo, Box::new(x), Box::new(y)) }
             x:(@) _ "/" _ y:@ { ast::ArithmeticExpr::BinaryOp(ast::BinaryOperator::Divide, Box::new(x), Box::new(y)) }
             --
-            x:@ _ "**" _ y:(@) { ast::ArithmeticExpr::BinaryOp(ast::BinaryOperator::Power, Box::new(x), Box::new(y)) }
+            x:@ _ "**" operand() _ y:(@) { ast::ArithmeticExpr::BinaryOp(ast::BinaryOperator::Power, Box::new(x), Box::new(y)) }
             --
-            "!" _ x:(@) { ast::ArithmeticExpr::UnaryOp(ast::UnaryOperator::LogicalNot, Box::new(x)) }
-            "~" _ x:(@) { ast::ArithmeticExpr::UnaryOp(ast::UnaryOperator::BitwiseNot, Box::new(x)) }
+            "!" operand() _ x:(@) { ast::ArithmeticExpr::UnaryOp(ast::UnaryOperator::LogicalNot, Box::new(x)) }
+            "~" operand() _ x:(@) { ast::ArithmeticExpr::UnaryOp(ast::UnaryOperator::BitwiseNot, Box::new(x)) }
             --
             // NOTE: We add negative lookahead to avoid ambiguity with the pre-increment/pre-decrement operators.
-            "+" !['+'] _ x:(@) { ast::ArithmeticExpr::UnaryOp(ast::UnaryOperator::UnaryPlus, Box::new(x)) }
-            "-" !['-'] _ x:(@) { ast::ArithmeticExpr::UnaryOp(ast::UnaryOperator::UnaryMinus, Box::new(x)) }
+            "+" !['+'] operand() _ x:(@) { ast::ArithmeticExpr::UnaryOp(ast::UnaryOperator::UnaryPlus, Box::new(x)) }
+            "-" !['-'] operand() _ x:(@) { ast::ArithmeticExpr::UnaryOp(ast::UnaryOperator::UnaryMinus, Box::new(x)) }
             --
             "++" _ x:lvalue() { ast::ArithmeticExpr::UnaryAssignment(ast::UnaryAssignmentOperator::PrefixIncrement, x) }
             "--" _ x:lvalue() { ast::ArithmeticExpr::UnaryAssignment(ast::UnaryAssignmentOperator::PrefixDecrement, x) }
             --
-            x:lvalue() _ "++" { ast::ArithmeticExpr::UnaryAssignment(ast::UnaryAssignmentOperator::PostfixIncrement, x) }
-            x:lvalue() _ "--" { ast::ArithmeticExpr::UnaryAssignment(ast::UnaryAssignmentOperator::PostfixDecrement, x) }
-            --
             n:literal_number() { ast::ArithmeticExpr::Literal(n) }
-            l:lvalue() { ast::ArithmeticExpr::Reference(l) }
+            // This is one rule because each further attempt to parse an index multiplies the time for
+            // the indexes that are nested in it.
+            x:lvalue() op:(_ op:postfix_operator() { op })? {
+                match op {
+                    Some(op) => ast::ArithmeticExpr::UnaryAssignment(op, x),
+                    None => ast::ArithmeticExpr::Reference(x),
+                }
+            }
             "(" _ expr:expression() _ ")" { expr }
         }
+
+        rule postfix_operator() -> ast::UnaryAssignmentOperator =
+            "++" { ast::UnaryAssignmentOperator::PostfixIncrement } /
+            "--" { ast::UnaryAssignmentOperator::PostfixDecrement }
+
+        // Tells an assignment from other expressions without parsing the index of its target.
+        rule assignment_start() =
+            variable_name() (&"[" index_text())? _ assignment_operator()
+
+        #[cache]
+        rule index_text() =
+            "[" ([^ '[' | ']'] / operand() index_text())* "]"
 
         rule lvalue() -> ast::ArithmeticTarget =
             name:variable_name() "[" index:expression() "]" {
