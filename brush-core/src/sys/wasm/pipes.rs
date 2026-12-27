@@ -165,17 +165,6 @@ pub(crate) fn pipe() -> std::io::Result<(PipeReader, PipeWriter)> {
     Ok((PipeReader::new(pipe.clone()), PipeWriter::new(pipe)))
 }
 
-/// Opens a file to read `contents` from.
-///
-/// # Arguments
-///
-/// * `contents` - What the file reads as.
-pub(crate) fn open_with_contents(contents: &[u8]) -> std::io::Result<OpenFile> {
-    let (reader, mut writer) = pipe()?;
-    std::io::Write::write_all(&mut writer, contents)?;
-    Ok(reader.into())
-}
-
 #[cfg(test)]
 #[allow(clippy::panic_in_result_fn, reason = "assertions in a fallible test")]
 mod tests {
