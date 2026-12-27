@@ -897,6 +897,9 @@ impl Execute for ast::ForClauseCommand {
             if is_break || result.is_continue() {
                 break;
             }
+
+            // A body of builtins may never wait for anything, so let the task yield here.
+            tokio::task::coop::consume_budget().await;
         }
 
         shell.set_last_exit_status(result.exit_code.into());
@@ -1075,6 +1078,9 @@ impl Execute for (WhileOrUntil, &ast::WhileOrUntilClauseCommand) {
             if is_break || result.is_continue() {
                 break;
             }
+
+            // A body of builtins may never wait for anything, so let the task yield here.
+            tokio::task::coop::consume_budget().await;
         }
 
         shell.set_last_exit_status(result.exit_code.into());
@@ -1138,6 +1144,9 @@ impl Execute for ast::ArithmeticForClauseCommand {
             if let Some(updater) = &self.updater {
                 updater.eval(shell, params, true).await?;
             }
+
+            // A body of builtins may never wait for anything, so let the task yield here.
+            tokio::task::coop::consume_budget().await;
         }
 
         shell.set_last_exit_status(result.exit_code.into());

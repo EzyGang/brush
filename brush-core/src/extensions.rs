@@ -138,14 +138,16 @@ impl ProcessLauncher for DefaultProcessLauncher {
 /// Trait for starting the tasks a shell runs concurrently with itself (e.g.,
 /// pipeline stages, asynchronous lists, and command and process substitutions).
 ///
-/// By default, they run on tokio's runtime with [`tokio::spawn`], which needs
-/// tokio to be driving the thread. A host provides its own spawner when
-/// something else drives it: for example, a WASI 0.3 component, whose async
+/// By default, they run on threads of their own under tokio's runtime, which
+/// needs tokio to be driving the calling thread. A host provides its own spawner
+/// when something else drives it: for example, a WASI 0.3 component, whose async
 /// imports only make progress under the component's own executor, can start the
 /// shell's tasks with [`tokio::task::spawn_local`] on a
 /// [`tokio::task::LocalSet`] it drives from that executor.
 pub trait TaskSpawner: Clone + Default + Send + Sync + 'static {
-    /// Starts running a future concurrently with the caller.
+    /// Starts running a future concurrently with the caller. The future may block
+    /// the thread it runs on (e.g., with synchronous I/O), so where there are
+    /// threads, run it on one that nothing else needs.
     ///
     /// # Arguments
     ///
@@ -173,8 +175,8 @@ pub trait TaskSpawner: Clone + Default + Send + Sync + 'static {
         F::Output: Send + Sync + 'static;
 }
 
-/// Default task spawner implementation: runs tasks on tokio's runtime, with
-/// blocking tasks on threads of their own where the platform has them.
+/// Default task spawner implementation: runs tasks under tokio's runtime, on
+/// threads of their own where the platform has them.
 #[derive(Clone, Default)]
 pub struct DefaultTaskSpawner;
 

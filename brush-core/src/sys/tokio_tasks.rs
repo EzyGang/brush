@@ -4,7 +4,16 @@ use futures::FutureExt as _;
 
 use crate::{error, tasks::TaskHandle};
 
-/// Starts running a future concurrently with the caller.
+/// Starts running a future concurrently with the caller, on a thread of its own.
+/// Dropping the runtime drops the future.
+///
+/// The future is shell code, whose builtins block on synchronous I/O. On one of
+/// the runtime's workers, it could keep that worker from the tasks it waits for,
+/// or never start: the worker that would run it may be the one the caller blocks.
+///
+/// The thread isn't from the runtime's pool of blocking threads. The shell can
+/// have any number of these tasks at once, each waiting for tasks in that pool,
+/// and dropping a runtime waits for its pool.
 ///
 /// # Arguments
 ///
@@ -14,7 +23,32 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    TaskHandle::from_future(tokio::spawn(future).map(|r| r.map_err(join_error)))
+    let runtime = tokio::runtime::Handle::current();
+    let (mut sender, receiver) = tokio::sync::oneshot::channel();
+    let started = std::thread::Builder::new()
+        .name("brush-task".to_owned())
+        .spawn(move || {
+            let output = runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    () = sender.closed() => None,
+                    output = future => Some(output),
+                }
+            });
+            if let Some(output) = output {
+                let _ = sender.send(output);
+            }
+        });
+
+    // The runtime owns the receiver, so dropping the runtime closes the channel.
+    let output = tokio::spawn(receiver);
+    TaskHandle::from_future(async move {
+        started?;
+        output
+            .await
+            .map_err(join_error)?
+            .map_err(|err| error::ErrorKind::TaskError(Box::new(err)).into())
+    })
 }
 
 /// Starts running a future that may block the thread it runs on (e.g., with
@@ -74,6 +108,23 @@ mod tests {
     #[tokio::test]
     async fn spawn_yields_a_task_error_if_the_task_panics() {
         assert!(is_task_error(&spawn(async { unwind() }).await));
+    }
+
+    /// A task must run even if its caller goes on to block the runtime's only worker, as a
+    /// builtin does that reads what the task writes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn spawn_runs_while_the_caller_blocks_its_worker() -> Result<(), error::Error> {
+        let caller = tokio::spawn(async {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let _task = spawn(async move { sender.send(()) });
+            receiver.recv_timeout(TIMEOUT).is_ok()
+        });
+        assert!(
+            caller.await.map_err(join_error)?,
+            "the task should have run"
+        );
+
+        Ok(())
     }
 
     #[tokio::test]
