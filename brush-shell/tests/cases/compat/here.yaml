@@ -932,3 +932,23 @@ cases:
       cat <<EOF
       [$*] [${u:-$*}]
       EOF
+
+  - name: "Large here docs that external commands read, read in part, or ignore"
+    stdin: |
+      big=$(printf '%0200000d' 7)
+      cat <<EOF | wc -c | tr -d ' '
+      $big
+      EOF
+      head -c 3 <<EOF
+      $big
+      EOF
+      echo
+      sleep 0.1 <<EOF
+      $big
+      EOF
+      echo "unread: $?"
+      sleep 0.1 <<EOF &
+      $big
+      EOF
+      wait
+      wc -c <<<"$big" | tr -d ' '
